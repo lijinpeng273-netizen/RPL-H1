@@ -1,4 +1,4 @@
-"""RPL PPO-MA and online distillation with an optional student PPO ramp."""
+"""Locomotion PPO and online distillation with an optional student PPO ramp."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ from dataclasses import dataclass
 
 import torch
 from torch import distributed as dist
+from torch.distributions import Independent, Normal, kl_divergence
 from torch.nn import functional as F
 
 from .memory import detach_state, index_state
-from .policy import LOWER, UPPER, Mirror, grouped_sum, teacher_targets
+from .policy import Mirror, teacher_targets
 
 GAMMA = 0.99
 LAMBDA = 0.95
@@ -39,12 +40,12 @@ class Schedule:
 
 
 def advantages(rewards, values, done, last_value):
-    """GAE per body group. Timeout rewards already include V(final_observation)."""
+    """GAE for [steps, environments]. Timeout rewards already include V(final_observation)."""
     result = torch.empty_like(values)
     running = torch.zeros_like(last_value)
     following = last_value
     for t in reversed(range(len(rewards))):
-        discount = GAMMA * (~done[t]).unsqueeze(-1)
+        discount = GAMMA * (~done[t])
         delta = rewards[t] + discount * following - values[t]
         running = delta + LAMBDA * discount * running
         result[t] = running
@@ -85,16 +86,16 @@ def collect(policy, env, teachers, state, steps, ppo):
             action = distribution.sample()
             row.update(
                 action=action,
-                logp=grouped_sum(distribution.log_prob(action)),
+                logp=distribution.log_prob(action),
                 old_mean=mean,
-                old_std=distribution.scale.clone(),
+                old_std=distribution.base_dist.scale.clone(),
             )
         else:
             action = mean
         if policy.critic is not None:
             row.update(priv=obs["priv"], value=_values(policy, obs))
         step = env.step(action.cpu().numpy())
-        score += float(step.reward.sum(axis=1).mean())
+        score += float(step.reward.mean())
         failures += int(step.failed.sum())
         successes += int(step.success.sum())
         timeouts += int(step.timeout.sum())
@@ -143,14 +144,14 @@ def _minibatches(data, initial, count):
 
 def _actor_ppo(policy, mean, batch, ppo):
     new = policy.distribution(mean, ppo)
-    log_ratio = grouped_sum(new.log_prob(batch["action"])) - batch["logp"]
+    log_ratio = new.log_prob(batch["action"]) - batch["logp"]
     ratio = log_ratio.exp()
     adv = batch["advantage"]
     surrogate = torch.minimum(adv * ratio, adv * ratio.clamp(1 - CLIP, 1 + CLIP))
-    entropy = grouped_sum(new.entropy()).mean()
+    entropy = new.entropy().mean()
     with torch.no_grad():
-        old = torch.distributions.Normal(batch["old_mean"], batch["old_std"])
-        kl = grouped_sum(torch.distributions.kl_divergence(old, new)).mean()
+        old = Independent(Normal(batch["old_mean"], batch["old_std"]), 1)
+        kl = kl_divergence(old, new).mean()
     return -surrogate.mean() - 0.01 * entropy, kl
 
 
@@ -194,8 +195,7 @@ class Trainer:
         else:
             mean, heights, delta = _replay(policy.actor, batch, initial)
             batch = {k: x.flatten(0, 1) for k, x in batch.items()}
-            lower, upper = (mean - batch["target"]).split([LOWER, UPPER], dim=-1)
-            imitation = lower.square().mean() + upper.square().mean()
+            imitation = F.mse_loss(mean, batch["target"])
             fresh = batch["fresh"]
             height_error = (heights - batch["scan"]).square().mean(-1)
             height = (height_error * fresh).sum() / fresh.sum().clamp(min=1)
@@ -205,7 +205,7 @@ class Trainer:
             loss = bc * imitation + 0.1 * height + 0.01 * odom
             metrics.update(bc=imitation.detach(), height=height.detach(), odom=odom.detach())
         if policy.critic is not None:
-            # Independent critics warm up during BC; no critic gradient reaches the actor.
+            # The independent critic warms up during BC without changing the actor's gradient.
             estimate = _values(policy, batch)
             clipped = batch["value"] + (estimate - batch["value"]).clamp(-CLIP, CLIP)
             target = batch["returns"]

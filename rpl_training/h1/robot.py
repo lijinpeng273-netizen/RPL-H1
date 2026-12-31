@@ -27,7 +27,7 @@ SIM_DT = 0.005
 DECIMATION = 4
 CONTROL_DT = SIM_DT * DECIMATION
 JOINT_NAMES = tuple(m.attrib["joint"] for m in _TRAINING.findall("actuator/motor"))
-# In RPL the locomotion policy can turn the waist independently of arm commands.
+# Only the two legs and waist receive policy actions.
 UPPER_NAMES = tuple(n for n in JOINT_NAMES if "shoulder" in n or "elbow" in n)
 LOWER_NAMES = tuple(n for n in JOINT_NAMES if n not in UPPER_NAMES)
 MASS = sum(float(body.attrib["mass"]) for body in _TRAINING.iter("inertial"))
@@ -94,8 +94,30 @@ def _joint_parameters():
 
 
 BASE_HEIGHT, DEFAULT_Q, KP, KD, Q_MIN, Q_MAX, EFFORT, VELOCITY = _joint_parameters()
-ACTION_SCALE = np.full(len(JOINT_NAMES), 0.25, dtype=np.float32)
+LOWER_IDX = joint_indices(JOINT_NAMES, LOWER_NAMES)
+ARM_IDX = joint_indices(JOINT_NAMES, UPPER_NAMES)
+# Median of H1 stairs reference_in_obstacle frames, pooling both arms
+# after mirroring roll and yaw. Stored here so training needs no motion files.
+_LEFT_ARM = {"shoulder_pitch": 0.112320, "shoulder_roll": 0.128902, "shoulder_yaw": -0.026077, "elbow": 1.020557}
+for _side in ("left", "right"):
+    for _axis, _angle in _LEFT_ARM.items():
+        _sign = -1 if _side == "right" and _axis in ("shoulder_roll", "shoulder_yaw") else 1
+        DEFAULT_Q[JOINT_NAMES.index(f"{_side}_{_axis}_joint")] = _sign * _angle
+if not np.all((DEFAULT_Q >= Q_MIN) & (DEFAULT_Q <= Q_MAX)):
+    raise ValueError("H1 default position outside URDF joint limits")
+
+ACTION_SCALE = np.full(len(LOWER_NAMES), 0.25, dtype=np.float32)
 ACTION_CLIP = 100.0
+
+
+def motor_targets(action: np.ndarray) -> np.ndarray:
+    """Map 11 policy outputs to 19 motor targets. Arm targets always stay at home."""
+    if action.shape != (len(LOWER_NAMES),):
+        raise ValueError("Expected 11 actions for the H1 legs and waist")
+    target = DEFAULT_Q.copy()
+    target[LOWER_IDX] += ACTION_SCALE * np.clip(action, -ACTION_CLIP, ACTION_CLIP)
+    return target
+
 
 # Local coordinates in each ankle frame. The two midfoot capsules sit 11 mm
 # above the support plane, so only the heel and toe touch a flat floor.
@@ -199,7 +221,7 @@ def build_model(*, floor: bool = True, visuals: bool = True) -> mujoco.MjModel:
 def reset_home(
     model: mujoco.MjModel, data: mujoco.MjData, *, x: float = 0.0, y: float = 0.0, z: float = BASE_HEIGHT
 ) -> None:
-    """Place the floating base and flexed legs at FGN's home pose, at rest."""
+    """Reset to the flexed-leg stance with both arms in the fixed stair posture."""
     import mujoco
 
     mujoco.mj_resetData(model, data)

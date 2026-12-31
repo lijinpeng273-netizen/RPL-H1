@@ -17,13 +17,17 @@ from .learning import Schedule, Trainer
 from .policy import H1Policy, HeightPolicy
 from .terrain import EXPERTS
 
-FORMAT = "rpl-h1-fgn-v1"
+FORMAT = "rpl-h1-legs-fgn-v2"
 
 
 def read_checkpoint(path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if checkpoint.get("format") != FORMAT or tuple(checkpoint["joints"]) != robot.JOINT_NAMES:
-        raise ValueError(f"{path} is not a compatible 19-axis H1 training checkpoint")
+    if (
+        checkpoint.get("format") != FORMAT
+        or tuple(checkpoint.get("joints", ())) != robot.LOWER_NAMES
+        or checkpoint.get("arm_pose") != robot.DEFAULT_Q[robot.ARM_IDX].tolist()
+    ):
+        raise ValueError(f"{path} requires a compatible 11-action H1 checkpoint with the current arm pose")
     return checkpoint
 
 
@@ -52,7 +56,8 @@ def _save(path, trainer, iteration, args, rank, world_size):
     if rank == 0:
         state = dict(
             format=FORMAT,
-            joints=robot.JOINT_NAMES,
+            joints=robot.LOWER_NAMES,
+            arm_pose=robot.DEFAULT_Q[robot.ARM_IDX].tolist(),
             mode=args.mode,
             expert=args.expert,
             tiny=args.tiny,

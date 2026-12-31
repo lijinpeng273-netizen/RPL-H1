@@ -6,8 +6,6 @@ import mujoco
 import numpy as np
 
 from rpl_training.h1 import robot
-from rpl_training.h1.motion import ArmMotions
-from rpl_training.paths import DATA_DIR
 
 
 class H1RobotTest(unittest.TestCase):
@@ -23,7 +21,7 @@ class H1RobotTest(unittest.TestCase):
             robot.joint_indices(source[:-1])
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             robot.joint_indices(source + source[:1])
-        np.testing.assert_allclose(robot.DEFAULT_Q, [0, 0, -0.4, 0.8, -0.4] * 2 + [0] * 9)
+        np.testing.assert_allclose(robot.DEFAULT_Q[robot.LOWER_IDX], [0, 0, -0.4, 0.8, -0.4] * 2 + [0])
         np.testing.assert_allclose(robot.KP, [500, 700, 700, 700, 30] * 2 + [100] + [60, 20, 10, 10] * 2)
         np.testing.assert_allclose(robot.KD, [5, 10, 10, 10, 2.5] * 2 + [5] + [3, 1.5, 1, 1] * 2)
         np.testing.assert_allclose(robot.VELOCITY, [23, 23, 23, 14, 9] * 2 + [23] + [9, 9, 20, 20] * 2)
@@ -74,22 +72,14 @@ class H1RobotTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "order"):
             robot.validate_model(model)
 
-    def test_loopable_accad_arm_commands(self):
-        library = ArmMotions()
-        sources = sorted((DATA_DIR / "motions" / "g1" / "falcon_accad_all").glob("*.npz"))
-        self.assertEqual(len(library), len(sources))
-        index = np.random.default_rng(0).integers(len(sources))
-        q = library.sample(np.random.default_rng(0))
-        with np.load(sources[index]) as source:
-            # At 50 Hz frame 25 should finish the initial 0.5 s blend. The
-            # selected clip starts inside the H1 angle and rate limits.
-            np.testing.assert_allclose(q[25], source["joint_pos"][0, [22, 23, 24, 25, 29, 30, 31, 32]])
-        arm = robot.joint_indices(robot.JOINT_NAMES, robot.UPPER_NAMES)
-        margin = 0.05 * (robot.Q_MAX[arm] - robot.Q_MIN[arm])
-        for trajectory in library._clips:
-            np.testing.assert_array_equal(trajectory[0], robot.DEFAULT_Q[arm])
-            np.testing.assert_array_equal(trajectory[-1], trajectory[0])
-            self.assertTrue(np.all(trajectory >= robot.Q_MIN[arm] + margin))
-            self.assertTrue(np.all(trajectory <= robot.Q_MAX[arm] - margin))
-            speed = np.abs(np.diff(trajectory, axis=0)) / robot.CONTROL_DT
-            self.assertTrue(np.all(speed <= 0.8 * robot.VELOCITY[arm] + 1e-5))
+    def test_motor_targets_keep_stair_pose_for_every_action(self):
+        left = np.array([0.112320, 0.128902, -0.026077, 1.020557])
+        arms = np.concatenate([left, left * [1, -1, -1, 1]])
+        np.testing.assert_allclose(robot.DEFAULT_Q[robot.ARM_IDX], arms)
+        action = np.linspace(-2, 2, 11)
+        target = robot.motor_targets(action)
+        np.testing.assert_allclose(target[robot.LOWER_IDX], robot.DEFAULT_Q[robot.LOWER_IDX] + 0.25 * action)
+        np.testing.assert_allclose(target[robot.ARM_IDX], arms)
+        np.testing.assert_array_equal(robot.motor_targets(np.zeros(11)), robot.DEFAULT_Q)
+        with self.assertRaises(ValueError):
+            robot.motor_targets(np.zeros(19))

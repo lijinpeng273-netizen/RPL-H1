@@ -1,1 +1,1 @@
-"""RPL / FALCON-Terrains training on top of Holosoma."""
+"""Single-camera H1 locomotion with terrain teachers and FGN students."""

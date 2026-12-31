@@ -9,15 +9,15 @@ import mujoco as mj
 import numpy as np
 
 from . import robot
-from .motion import ArmMotions
 from .perception import CAMERA_INTERVAL, DEPTH_SHAPE, SCAN_XY, SOLE_PROBES, DepthCamera, yaw_rotation
 from .rewards import RewardInputs, RewardState, compute_rewards
 from .terrain import EXPERTS, HALF_WIDTH, MIX, PIT, ROUTES, Course
 
 HISTORY = 5
-ODOM_DIM = 6 + 3 * len(robot.JOINT_NAMES)  # gyro, gravity, q, dq, previous action
-FRAME_DIM = ODOM_DIM + 8 + len(robot.UPPER_NAMES)  # commands except global heading, arm targets
-PRIV_DIM = FRAME_DIM + 5  # base velocity, loads
+ACTION_DIM = len(robot.LOWER_NAMES)
+ODOM_DIM = 6 + 3 * ACTION_DIM  # gyro, gravity, leg/waist q, dq and previous action
+FRAME_DIM = ODOM_DIM + 8  # commands except global heading
+PRIV_DIM = FRAME_DIM + 3  # base velocity
 DT = robot.CONTROL_DT
 OUT, WAIT, BACK = range(3)
 
@@ -64,11 +64,10 @@ class Transition:
 class World:
     """One independent course. Recompile static terrain only at episode boundaries."""
 
-    def __init__(self, route, rng, motions, camera, randomize, max_steps):
+    def __init__(self, route, rng, camera, randomize, max_steps):
         self.route = int(route)
         self.name = ROUTES[self.route]
         self.rng = rng
-        self.motions = motions
         self.camera = camera
         self.randomize = randomize
         self.max_steps = max_steps
@@ -76,7 +75,6 @@ class World:
 
     def reset(self, level, scale, dr, reverse=False):
         self.level = int(level)
-        self.scale = max(0, (scale - 0.1) / 0.9)  # introduce arm motion after initial stabilization
         self.course = Course.generate(self.name, self.level, self.rng)
         root = robot.model_xml(visuals=False)
         dr = dr if self.randomize else 0
@@ -90,7 +88,7 @@ class World:
             return np.array([m.body(side + "_" + name + "_link").id for side in ("left", "right")])
 
         self.soles, self.ankles = pair("sole"), pair("ankle")
-        self.knees, self.hands = pair("knee"), pair("hand")
+        self.knees = pair("knee")
         self.base, self.torso = m.body("pelvis").id, m.body("torso_link").id
         self.kp = robot.KP * (1 + dr * self.rng.uniform(-0.1, 0.1, m.nu))
         self.kd = robot.KD * (1 + dr * self.rng.uniform(-0.1, 0.1, m.nu))
@@ -99,8 +97,6 @@ class World:
         m.dof_frictionloss[6:] = dr * self.rng.uniform(0, 0.015, m.nu) * robot.EFFORT
         # MuJoCo mixes same-priority contact friction with max(), so set both surfaces.
         m.geom_friction[:, 0] = friction
-        self.load = -self.rng.uniform(0, 25, 2) * scale if self.randomize else np.zeros(2)
-        self.clip = self.motions.sample(self.rng)
         self.phase = BACK if reverse else OUT
         self.crossed = False
         self.steps = self.wait_left = 0
@@ -109,8 +105,7 @@ class World:
         x, z = (self.course.target, self.course.rise) if reverse else (0, 0)
         robot.reset_home(m, d, x=x, z=z + robot.BASE_HEIGHT)
         self.pose = np.array([x, 0, 0.0])
-        self.action = np.zeros(m.nu)
-        self.ee = np.zeros((2, 6))
+        self.action = np.zeros(ACTION_DIM)
         self.clean = np.zeros((HISTORY, FRAME_DIM), np.float32)
         self.noisy = np.zeros_like(self.clean)
         self.priv = np.zeros((HISTORY, PRIV_DIM), np.float32)
@@ -147,23 +142,28 @@ class World:
             self.command[1] = np.clip(-self.xyz[1], -0.25, 0.25)
             self.command[2] = np.clip(-self.yaw, -0.7, 0.7)
             self.command[4] = 1
-        self.ref = self.scale * self.clip[self.steps % len(self.clip)]
         # Use the torso IMU, not the simulator's unobservable floating base velocity.
         sensors = np.concatenate(
-            (0.25 * self.gyro, self.gravity[self.torso], d.qpos[7:] - robot.DEFAULT_Q, 0.05 * d.qvel[6:], self.action)
+            (
+                0.25 * self.gyro,
+                self.gravity[self.torso],
+                (d.qpos[7:] - robot.DEFAULT_Q)[robot.LOWER_IDX],
+                0.05 * d.qvel[6:][robot.LOWER_IDX],
+                self.action,
+            )
         )
         cmd = np.r_[self.command[:3], self.command[4:8], 2 * (self.command[8] - robot.BASE_HEIGHT)]
-        frame = np.concatenate((sensors, cmd, self.ref))
+        frame = np.concatenate((sensors, cmd))
         noisy = frame.copy()
         if self.randomize and self.camera:
             noisy[:3] += self.rng.normal(0, 0.25 * 0.0005, 3)
             noisy[3:6] += self.rng.uniform(-0.01, 0.01, 3)
-            noisy[6:25] += self.rng.uniform(-0.01, 0.01, 19)
-            noisy[25:44] += self.rng.uniform(-0.1, 0.1, 19)
+            noisy[6 : 6 + ACTION_DIM] += self.rng.uniform(-0.01, 0.01, ACTION_DIM)
+            noisy[6 + ACTION_DIM : 6 + 2 * ACTION_DIM] += self.rng.uniform(-0.1, 0.1, ACTION_DIM)
         for buf, row in (
             (self.clean, frame),
             (self.noisy, noisy),
-            (self.priv, np.r_[frame, 2 * self.base_twist[3:], self.load / 25]),
+            (self.priv, np.r_[frame, 2 * self.base_twist[3:]]),
         ):
             if start:
                 buf[:] = row
@@ -199,12 +199,13 @@ class World:
 
     def advance(self, action):
         m, d = self.model, self.data
-        prev_dq = d.qvel[6:].copy()
-        target = robot.DEFAULT_Q + robot.ACTION_SCALE * action
-        d.xfrc_applied[self.hands, 2] = self.load
+        prev_dq = d.qvel[6:][robot.LOWER_IDX]
+        target = robot.motor_targets(action)
         lo, hi = m.actuator_ctrlrange.T
         for _ in range(robot.DECIMATION):
             pd = self.kp * (target - d.qpos[7:]) - self.kd * d.qvel[6:]
+            # Bias compensation on the eight arm motors only, before saturation.
+            pd[robot.ARM_IDX] += d.qfrc_bias[6:][robot.ARM_IDX]
             d.ctrl[:] = pd.clip(lo, hi)
             mj.mj_step(m, d)
         mj.mj_forward(m, d)
@@ -213,7 +214,6 @@ class World:
         rot = self.rot[self.soles]
         probes = feet[:, None] + SOLE_PROBES @ rot[:, :, :2].transpose(0, 2, 1)
         samples = probes[:, :50, 2] - self.course.height(probes[:, :50, :2])
-        ee = np.array([_velocity(m, d, body) for body in self.hands])
         x, y, z = self.xyz
         g = self.gravity[self.base]
         failed = bool(
@@ -229,10 +229,10 @@ class World:
             terrain=self.name,
             level=self.level,
             command=self.command,
-            q=d.qpos[7:],
-            dq=d.qvel[6:],
+            q=d.qpos[7:][robot.LOWER_IDX],
+            dq=d.qvel[6:][robot.LOWER_IDX],
             prev_dq=prev_dq,
-            torque=d.ctrl,
+            torque=d.ctrl[robot.LOWER_IDX],
             action=action,
             prev_action=self.action,
             base_vel=self.base_twist[3:],
@@ -250,17 +250,11 @@ class World:
             knees_pos=d.xpos[self.knees],
             foot_samples=samples,
             edge=self.course.at_edge(probes[:, 50:, :2]),
-            arm_ref=self.ref,
             terminated=failed,
-            ee_vel=ee[:, 3:],
-            ee_omega=ee[:, :3],
-            prev_ee_vel=self.ee[:, 3:],
-            prev_ee_omega=self.ee[:, :3],
-            hand_force_z=self.load,
             height_range=self.spread,
             reset=self.steps == 0,
         )
-        self.action, self.ee = action, ee
+        self.action = action
         self.steps += 1
         success = self.phase == BACK and x <= 0 and not failed
         if self.phase == OUT and x >= self.course.target:
@@ -293,10 +287,9 @@ class H1Batch:
             self.scale, self.penalty, self.length = curriculum["scale"], curriculum["penalty"], curriculum["length"]
             self.levels[:] = curriculum["levels"]
             routes = curriculum["routes"]
-        motions = ArmMotions()
         camera = None if expert else DepthCamera()
         self.worlds = [
-            World(r, np.random.default_rng(rng.integers(2**32)), motions, camera, randomize, max_steps) for r in routes
+            World(r, np.random.default_rng(rng.integers(2**32)), camera, randomize, max_steps) for r in routes
         ]
         self.obs = _stack([self._reset(i) for i in range(n)])
 
@@ -321,13 +314,13 @@ class H1Batch:
 
     def step(self, actions):
         actions = np.asarray(actions)
-        if actions.shape != (self.n, len(robot.JOINT_NAMES)) or not np.isfinite(actions).all():
-            raise ValueError("Expected finite [N,19] H1 actions")
+        if actions.shape != (self.n, ACTION_DIM) or not np.isfinite(actions).all():
+            raise ValueError("Expected finite [N,11] H1 leg and waist actions")
         actions = actions.clip(-robot.ACTION_CLIP, robot.ACTION_CLIP)
         results = [w.advance(a) for w, a in zip(self.worlds, actions)]
         rows, observations, success, timeout = zip(*results)
         inputs = RewardInputs(**_stack(rows))
-        lower, upper, terms = compute_rewards(inputs, self.contact, DT, self.penalty)
+        reward, terms = compute_rewards(inputs, self.contact, DT, self.penalty)
         success, timeout = np.asarray(success, bool), np.asarray(timeout, bool)
         done = inputs.terminated | success | timeout
         x = np.array([w.xyz[0] for w in self.worlds])
@@ -352,6 +345,4 @@ class H1Batch:
                 self.levels[i] = np.clip(self.levels[i] + (1 if promote else -1), 0, 9)
                 observations[i] = self._reset(i)
         self.obs = _stack(observations)
-        return Transition(
-            self.obs, np.stack((lower, upper), 1), done, timeout, inputs.terminated, success, x, terminal, terms
-        )
+        return Transition(self.obs, reward, done, timeout, inputs.terminated, success, x, terminal, terms)

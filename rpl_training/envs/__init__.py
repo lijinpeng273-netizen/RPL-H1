@@ -1,1 +1,0 @@
-"""RPL loco-manipulation environments."""

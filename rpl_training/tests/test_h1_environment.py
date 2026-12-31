@@ -12,6 +12,29 @@ from rpl_training.h1.terrain import ROUTES, START, Course
 
 
 class H1EnvironmentTest(unittest.TestCase):
+    def test_leg_only_observations_and_arm_hold(self):
+        env = H1Batch(2, randomize=False)
+        self.assertEqual(env.obs["state"].shape, (2, 235))
+        self.assertEqual(env.obs["clean"].shape, (2, 235))
+        self.assertEqual(env.obs["priv"].shape, (2, 250))
+        with self.assertRaises(ValueError):
+            env.step(np.zeros((2, 19)))
+        for _ in range(10):
+            step = env.step(np.zeros((2, 11)))
+            self.assertEqual(step.reward.shape, (2,))
+            self.assertEqual(len(step.terms), 36)
+            self.assertFalse(step.done.any())
+            for w in env.worlds:
+                np.testing.assert_allclose(w.data.qpos[7 + robot.ARM_IDX], robot.DEFAULT_Q[robot.ARM_IDX], atol=0.01)
+                np.testing.assert_allclose(w.data.xfrc_applied, 0)
+        before = env.obs["clean"][0, -47:]
+        w = env.worlds[0]
+        w.data.qpos[7 + robot.ARM_IDX] += 0.05
+        w.data.qvel[6 + robot.ARM_IDX] += 0.5
+        mj.mj_forward(w.model, w.data)
+        w._sensors()
+        np.testing.assert_allclose(w._observe()["clean"][-47:], before)
+
     def test_velocity_uses_pelvis_axes_not_principal_inertia_axes(self):
         world = H1Batch(1, randomize=False).worlds[0]
         world.data.qvel[:6] = [1, 0, 0, 0, 0, 1]
@@ -42,7 +65,7 @@ class H1EnvironmentTest(unittest.TestCase):
         self.assertAlmostEqual(depth[30, 15] * 3.8 + 0.2, -distance * ray[2], places=5)
         self.assertTrue(env.obs["fresh"][0])
         for step in range(1, 6):
-            tr = env.step(np.zeros((1, 19)))
+            tr = env.step(np.zeros((1, 11)))
             self.assertFalse(tr.done[0])
             self.assertEqual(tr.obs["fresh"][0], step == 5)
             if step < 5:
@@ -61,7 +84,7 @@ class H1EnvironmentTest(unittest.TestCase):
         # Place the base on the arrival platform and shorten only the wait.
         robot.reset_home(world.model, world.data, x=world.course.target + 0.05, z=robot.BASE_HEIGHT + world.course.rise)
         for phase in (WAIT, BACK):
-            tr = env.step(np.zeros((1, 19)))
+            tr = env.step(np.zeros((1, 11)))
             self.assertEqual(world.phase, phase)
             self.assertFalse(tr.done[0] or tr.obs["reset"][0])
             if phase == WAIT:
@@ -70,7 +93,7 @@ class H1EnvironmentTest(unittest.TestCase):
         self.assertEqual(world.steps, 2)
         self.assertLess(world.command[0], 0)
         robot.reset_home(world.model, world.data, x=-0.05)
-        tr = env.step(np.zeros((1, 19)))
+        tr = env.step(np.zeros((1, 11)))
         self.assertTrue(tr.done[0] and tr.success[0] and tr.obs["reset"][0])
         self.assertFalse(tr.failed[0] or tr.timeout[0])
         self.assertEqual(world.phase, OUT)
@@ -79,7 +102,7 @@ class H1EnvironmentTest(unittest.TestCase):
         env = H1Batch(2, seed=4, randomize=False)
         reference = H1Batch(2, seed=4, randomize=False)
         env.worlds[1].max_steps = 1
-        actions = np.full((2, 19), 0.1)
+        actions = np.full((2, 11), 0.1)
         tr = env.step(actions)
         before_reset = reference.step(actions).obs
         for flag in (tr.done, tr.timeout, tr.obs["reset"], tr.obs["fresh"]):

@@ -1,4 +1,21 @@
-# **[CoRL 2026] RPL: Learning Robust Humanoid Perceptive Locomotion on Challenging Terrains**
+# H1 单前相机地形行走训练
+
+本仓库基于 RPL，使用 MuJoCo 和 PyTorch 训练 Unitree H1。保留 19 轴物理模型，策略只控制双腿 10 轴和腰部偏航 1 轴。双臂使用从 H1 登阶数据提取的固定姿态，训练和评估均无需动作文件。
+
+在装有 Conda 的服务器上，从仓库根目录运行 `bash install_h1.sh` 安装并验证 H1 训练环境。详见[服务器安装和训练命令](docs/H1训练与迁移报告.md#服务器操作)。
+
+1. 分别训练踏石、楼梯、坡道三个 PPO 教师。教师可以读取局部地形高度图。
+2. 使用相同教师训练两个 FGN 学生，选择纯蒸馏或模仿预热后逐渐加入 PPO。两个学生都只使用前置深度相机，折返时保留记忆。
+
+训练入口默认使用 H1。历史 19 维动作模型与当前 11 维策略不兼容，需要重新训练教师和学生。物理仿真、深度射线和奖励计算在 CPU 上完成，神经网络可以使用 GPU。
+
+- [固定姿态、训练流程和验证记录](docs/H1训练与迁移报告.md)
+- [36 项奖励函数及权重](docs/H1奖励函数对照.md)
+- [H1 模型资产来源](rpl_training/data/robots/h1/README.md)
+
+## 原始研究
+
+**[CoRL 2026] RPL: Learning Robust Humanoid Perceptive Locomotion on Challenging Terrains**
 
 <p align="center">
   Yuanhang Zhang, Younggyo Seo, Juyue Chen, Yifu Yuan, Koushil Sreenath,
@@ -12,216 +29,3 @@
     <a href="https://youtu.be/HLWY-KYt4gk">Video</a>
   </strong>
 </p>
-
-![](assets/website_hero.gif)
-
-> [!NOTE]
-> **Research release only.** For potential issues and future support, please open an issue here or directly contact Yuanhang Zhang (yuanhang0610@gmail.com).
-> Any integration of RPL features into [Holosoma](https://github.com/amazon-far/holosoma) mainline is a separate effort and will not be reflected here. We use IsaacGym as the training backend since IsaacSim is not fully supported yet (force perturbation not implemented in IsaacSim API).
-
-Code for RPL - per-terrain experts RL training, multi-depth distillation, and sim2sim, built on [Holosoma](https://github.com/amazon-far/holosoma).
-
-## H1 单前相机训练
-
-19 轴 H1 的 [迁移报告和服务器训练命令](docs/H1训练与迁移报告.md) 与 [46 项奖励函数对照](docs/H1奖励函数对照.md) 适用于本仓库新增的 MuJoCo + PyTorch 入口。先训练 RPL 地形教师，再选择 FGN 单前相机纯蒸馏或渐进 PPO。H1 使用 `requirements-h1.txt`，启动时指定 `ROBOT=h1`。以下原有说明和默认脚本仍面向 G1。
-
-## Original G1 release
-
-Capabilities:
-
-- **Bidirectional Multi-Terrain Locomotion** - walks forward and backward across stairs, stepping stones, and slopes.
-- **Whole-Body Teleoperation** - tracks commanded base velocity and end-effector pose, with base height and torso orientation adjustable during stance.
-- **Force-Adaptive Payload Carrying** - compensates for unknown external forces at the end effectors.
-
-## Repo layout
-
-| Path | What it holds |
-| --- | --- |
-| [`thirdparty/holosoma/`](https://github.com/amazon-far/holosoma) | Holosoma core (git submodule): warp ray-cast multi-depth rendering, PPO-MA, DAgger-MA, ViT / CNN modules, terrains |
-| `rpl_training/` | Everything outside Holosoma core: loco-manipulation env, manager terms, presets, launchers, tests |
-| `rpl_training/data/` | ACCAD upper-body motion clips and the four teachers (`models/`) |
-| `rpl_sim2sim/` | Sim2sim: MuJoCo environment (sim side), the depth student for `holosoma_inference` (policy side), reference student exports |
-
-## Setup
-
-Linux with NVIDIA GPUs.
-
-```bash
-git clone --recurse-submodules https://github.com/amazon-far/RPL.git
-cd RPL
-```
-
-The [sim2sim demo](#sim2sim-mujoco) and [training](#training) each install their own conda envs.
-
-## Sim2sim (MuJoCo)
-
-https://github.com/user-attachments/assets/e0c3e96a-239f-4308-b16d-7e270d708463
-
-Runs the depth student in the MuJoCo sim2sim environment in
-`rpl_sim2sim/` ([video](assets/rpl_sim2sim.mp4)). The sim and the policy run
-as two processes communicating over Unitree `sdk2py` (DDS), with depth images passed through shared memory.
-
-### 1. Install
-
-```bash
-bash rpl_sim2sim/setup_env.sh
-```
-
-This builds two conda envs under `~/.holosoma_deps/miniconda3` (override with `CONDA_ROOT`):
-
-| Env | Role | Override |
-| --- | --- | --- |
-| `rplmujoco` | Sim: MuJoCo, depth renderer, Xbox pad, Unitree SDK bridge | `SIM_ENV` |
-| `rplinference` | Policy: `holosoma_inference` + the RPL depth student | `POLICY_ENV` |
-
-The script needs an existing conda at `CONDA_ROOT`. If you have none, run
-`thirdparty/holosoma/scripts/setup_mujoco.sh` once first.
-
-### 2. Launch
-
-> [!TIP]
-> We highly recommend an **Xbox** controller for sim2sim. Plug it into the host running `run_sim.sh`.
-> The keyboard works, but it's harder to steer smoothly.
-
-Start the sim first, then the policy, each in its own terminal:
-
-```bash
-# Terminal 1: sim (terrain course, Xbox pad on this host)
-bash rpl_sim2sim/run_sim.sh
-
-# Terminal 2: policy (shipped student)
-bash rpl_sim2sim/run_policy.sh
-```
-
-| Goal | Command |
-| --- | --- |
-| Run your own student | `run_policy.sh --task.model-path /path/model_XXXXX.onnx` |
-| Use the keyboard instead of an Xbox pad | `run_sim.sh --no-joystick` (see [Controls](#controls)) |
-
-`run_sim.sh --help` and `run_policy.sh --help` list the rest.
-
-### 3. Walk
-
-1. Release the elastic band: press `9` in the MuJoCo window.
-2. Start the policy right away: `start` on the pad (`]` on the keyboard).
-3. Switch to walking: `R2` (`=`).
-4. Drive with the sticks (`w/s/a/d`, `q/e`).
-
-### Controls
-
-**Policy, Xbox pad:**
-
-<table>
-<tr>
-<td>
-
-| Input | Action |
-| --- | --- |
-| `start` | Start the policy |
-| `A` + `X` | Init pose |
-| `R2` | Toggle stand / walk |
-| Left stick | Forward speed |
-| Right stick | Yaw |
-| `L2` | Zero velocity |
-| `B` + `Y` | Stop |
-| `B` + d-pad up / down | Base height |
-| `Y` / `select` + d-pad | Waist |
-| `R1` + d-pad | Hands forward / back, apart / together |
-| `X` + d-pad up / down | Hands up / down |
-
-</td>
-<td><img src="assets/xbox_controls.svg" alt="Xbox controller layout" width="400"></td>
-</tr>
-</table>
-
-<details>
-<summary><b>Policy, keyboard</b> (instead of the Xbox pad)</summary>
-
-Run `run_sim.sh --no-joystick` and
-`run_policy.sh --task.velocity-input keyboard --task.state-input keyboard`:
-
-| Key | Action |
-| --- | --- |
-| `]` | Start the policy |
-| `i` | Init pose |
-| `=` | Toggle stand / walk |
-| `w` / `s` / `a` / `d` | Linear velocity |
-| `q` / `e` | Angular yaw velocity |
-| `o` | Stop |
-
-</details>
-
-**MuJoCo window:**
-
-| Key | Action |
-| --- | --- |
-| `9` | Release the elastic band |
-| `7` / `8` | Band length |
-| `3` - `6` | Move the band anchor |
-| `R` | Toggle video recording (`logs/sim2sim/simulation.mp4`) |
-
-## Training
-
-### Install
-
-```bash
-bash rpl_training/training_runs/setup_env.sh
-```
-
-This builds the IsaacGym conda env `hsgym`. Optional environment variables:
-
-| Variable | Effect |
-| --- | --- |
-| `ENV_NAME` | Conda env name (default `hsgym`) |
-| `HOLOSOMA_LOCAL_DIR` | Use another Holosoma checkout instead of `thirdparty/holosoma` |
-
-The launchers log to W&B by default. Set `LOGGER=disabled` to keep logs local under `logs/`, or
-`WANDB_PROJECT` / `WANDB_ENTITY` / `RUN_NAME` to pick the W&B destination. `NGPUS` sets the number of GPUs,
-and extra arguments pass through to `rpl_training.train_agent`.
-
-### 1. Train the RL experts
-We recommend training the experts on 4 GPUs.
-```bash
-NGPUS=4 EXPERT=stones bash rpl_training/training_runs/run_expert.sh --training.name stones-expert
-NGPUS=4 EXPERT=stairs bash rpl_training/training_runs/run_expert.sh --training.name stairs-expert
-NGPUS=4 EXPERT=slopes bash rpl_training/training_runs/run_expert.sh --training.name slopes-expert
-```
-
-### 2. Distill the multi-depth student
-We recommend training the student on 8 GPUs.
-```bash
-NGPUS=8 bash rpl_training/training_runs/run_distill.sh --training.name rpl-student
-```
-
-It loads the shipped teachers
-by default. To distill your
-own experts, pass either:
-
-```bash
-# A directory with the same per-terrain layout as rpl_training/data/models
---algo.config.ckpt-teacher DIR
-
-# Or one W&B checkpoint per terrain (slopes, stairs_up, stairs_down, stepping_stones_columns)
---algo.config.ckpt-teacher-wandb.slopes wandb://ENTITY/PROJECT/RUN_ID/model_XXXXX.pt
-```
-
-Distillation runs export `model_XXXXX.onnx` next to each checkpoint for [sim2sim](#sim2sim-mujoco).
-
-
-
-## Citation
-
-```bibtex
-@article{zhang2026rpl,
-  title   = {RPL: Learning Robust Humanoid Perceptive Locomotion on Challenging Terrains},
-  author  = {Zhang, Yuanhang and Seo, Younggyo and Chen, Juyue and Yuan, Yifu and Sreenath, Koushil and Abbeel, Pieter and Sferrazza, Carmelo and Liu, Karen and Duan, Rocky and Shi, Guanya},
-  journal = {arXiv preprint arXiv:2602.03002},
-  year    = {2026}
-}
-```
-
-Related: [FALCON](https://lecar-lab.github.io/falcon-humanoid/)
-
-## License
-
-Apache-2.0, see [`LICENSE`](LICENSE).

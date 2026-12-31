@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Run from the repository root in a PyTorch + MuJoCo environment.
 set -euo pipefail
+if [[ "${ROBOT:-h1}" != h1 ]]; then
+    echo "These launchers support only ROBOT=h1." >&2
+    exit 2
+fi
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 launcher=("${PYTHON:-python}")

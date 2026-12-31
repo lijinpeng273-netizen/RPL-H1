@@ -3,7 +3,6 @@ __pycache__
 *.egg-info
 *.log
 *.onnx
-!rpl_sim2sim/models/*.onnx
 .idea/
 .vscode
 .ipynb_checkpoints/
