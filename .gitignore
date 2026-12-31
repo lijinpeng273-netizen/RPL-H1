@@ -1,0 +1,14 @@
+*.py[cod]
+__pycache__
+*.egg-info
+*.log
+*.onnx
+!rpl_sim2sim/models/*.onnx
+.idea/
+.vscode
+.ipynb_checkpoints/
+.DS_Store
+logs
+logs_eval
+wandb
+MUJOCO_LOG.TXT

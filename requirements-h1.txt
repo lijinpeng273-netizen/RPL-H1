@@ -1,0 +1,4 @@
+# Standalone H1 entry points. Install a CUDA build of PyTorch first for GPU training.
+numpy>=1.26,<3
+mujoco==3.16.0
+torch>=2.4,<3
